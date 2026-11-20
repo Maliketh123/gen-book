@@ -4,7 +4,6 @@
 #include"itch.hpp"
 #include<cstdint>
 
-
 struct RefStats{
     std::uint64_t new_orders = 0;
     std::uint64_t increasing = 0;
@@ -15,6 +14,12 @@ struct RefStats{
     std::uint64_t min_ref = 0;
     std::uint64_t max_ref = 0;
 };
+
+struct RefReport{
+    RefStats all;
+    RefStats stream[4];
+};
+
 
 inline void add_ref(RefStats& today,std::size_t r){
     today.new_orders++;
@@ -44,14 +49,62 @@ inline void add_ref(RefStats& today,std::size_t r){
     }
 }
 
+inline RefReport ref_order_report(const std::uint8_t* p,std::size_t size){
+    std::uint64_t pos = 0;
+    RefReport report;
+
+    while(pos+2 <= size){
+        std::uint64_t r = report.all.max_ref;
+        std::uint64_t length = read_be<std::uint16_t,2>(p+pos);
+        if(2 + pos +length > size){
+            break;
+        }
+        if(char(p[pos+2]) == 'A'){
+            if(read_be<std::uint16_t,2>(p+pos) != 36){
+                pos += length+2;
+                continue;
+            }
+            else{
+                r = read_be<std::uint64_t,8>(p+pos+11+2);
+                add_ref(report.all,r);
+                add_ref(report.stream[r%4],r);
+            }
+        }
+        else if(char(p[pos+2]) == 'F'){
+             if(read_be<std::uint16_t,2>(p+pos) != 40){
+                    pos += length+2;
+                    continue;
+                }
+                else{
+                   r = read_be<std::uint64_t,8>(p+pos+2+11);
+                     add_ref(report.all,r);
+                     add_ref(report.stream[r%4],r);
+                }
+        }
+
+        else if(char(p[pos+2]) == 'U'){
+            if(read_be<std::uint16_t,2>(p+pos) != 35){
+                    pos += length+2;
+                    continue;
+                }
+                else{
+                    r = read_be<std::uint64_t,8>(p+pos+2+19);
+                    add_ref(report.all,r);
+                    add_ref(report.stream[r%4],r);
+                }
+        }
+        pos = pos + length + 2;
+    }
+
+    return report;
+}
+
 inline RefStats ref_order_stats(const std::uint8_t* p,std::size_t size){
         std::uint64_t pos = 0;
         RefStats today;
-        std::uint64_t mn_rf = today.min_ref;
-        std::uint64_t mx_rf = today.max_ref;
 
         while(pos + 2 <= size){
-            std::uint64_t r = mx_rf;
+            std::uint64_t r = today.max_ref;
             std::uint16_t length = read_be<std::uint16_t,2>(p+pos);
             if(pos + length + 2 > size){
                 break;
