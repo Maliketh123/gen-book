@@ -10,19 +10,20 @@ struct Slot{
     Order order;
 };
 
-class NurseryStore{
+template<class Old>
+class BasicNursery{
     private:
-    HashStore live;
+      Old live;
     std::size_t window;
   std::vector<std::vector<std::optional<Slot>>> nursery_store;
   std::uint64_t Promotions = 0;
   std::uint64_t Count = 0;
     public:
-    explicit NurseryStore(std::size_t W) : window(W),nursery_store(4,std::vector<std::optional<Slot>>(W)){};
+    explicit BasicNursery(std::size_t W) : window(W),nursery_store(4,std::vector<std::optional<Slot>>(W)){};
 
 
     inline void remove(std::uint64_t r){
-         auto& box =   nursery_store[r%4][(r/4)%window];
+         auto& box =   nursery_store[r%4][((r/4)&(window - 1))];
             if(box.has_value() && box -> r == r){
                 box = std::nullopt;
                 Count--;
@@ -40,7 +41,7 @@ class NurseryStore{
     Slot slot;
     slot.r = r;
     slot.order = order;
-     auto& box =   nursery_store[r%4][(r/4)%window];
+     auto& box =   nursery_store[r%4][((r/4)&(window - 1))];
         if(!box.has_value()){
             Order* ptr = live.find(r);
             if(ptr == nullptr){
@@ -73,8 +74,8 @@ class NurseryStore{
             }
         }
 }
-    inline Order* find(std::size_t r){
-       auto& box = nursery_store[r%4][(r/4)%window];
+    inline Order* find(std::uint64_t r){
+       auto& box = nursery_store[r%4][((r/4)&(window - 1))];
        if(box.has_value() && box -> r == r){
         return &box->order;
        }
@@ -87,3 +88,4 @@ class NurseryStore{
         return Promotions;
     }
 };
+using NurseryStore = BasicNursery<HashStore>;

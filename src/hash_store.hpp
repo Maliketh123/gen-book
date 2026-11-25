@@ -2,9 +2,10 @@
 #include<unordered_map>
 #include"order.hpp"
 
-class HashStore{
+template<class Map>
+class MapStore{
     private:
-    std::unordered_map<std::uint64_t,Order> live;
+    Map live;
     public:
     inline bool add(std::size_t ref,const Order& order){
        auto a = live.insert_or_assign(ref,order);
@@ -30,6 +31,7 @@ class HashStore{
        }
     }
 };
+using HashStore = MapStore<std::unordered_map<std::uint64_t,Order>>;
 
 
 
