@@ -4,6 +4,8 @@
 #include<optional>
 #include<vector>
 #include<cstdint> 
+#include<array>
+#include<algorithm>
 
 struct Slot{
     std::uint64_t r;
@@ -16,12 +18,11 @@ class BasicNursery{
       Old live;
     std::size_t window;
   std::vector<std::vector<std::optional<Slot>>> nursery_store;
+  std::array<std::uint64_t,4> max_ref_stream{};
   std::uint64_t Promotions = 0;
   std::uint64_t Count = 0;
     public:
     explicit BasicNursery(std::size_t W) : window(W),nursery_store(4,std::vector<std::optional<Slot>>(W)){};
-
-
     inline void remove(std::uint64_t r){
          auto& box =   nursery_store[r%4][((r/4)&(window - 1))];
             if(box.has_value() && box -> r == r){
@@ -42,15 +43,18 @@ class BasicNursery{
     slot.r = r;
     slot.order = order;
      auto& box =   nursery_store[r%4][((r/4)&(window - 1))];
+     // r is bigger than every ref ever added in its stream, so it cannot be live anywhere:
+     // the lookup in the old generation can be skipped.
+     bool is_new = r > max_ref_stream[r%4];
         if(!box.has_value()){
-            Order* ptr = live.find(r);
-            if(ptr == nullptr){
+            if(is_new || live.find(r) == nullptr){
                 box = slot;
                 Count++;
+                max_ref_stream[r%4] = std::max(r,max_ref_stream[r%4]);
                 return true;
             }
             else{
-                bool check = live.add(r,order);
+                live.add(r,order);
                 return false;
             }
         }
@@ -59,13 +63,13 @@ class BasicNursery{
              return false;
         }
         else{
-            Order* ptr = live.find(r);
-            if(ptr == nullptr){
+            if(is_new || live.find(r) == nullptr){
                 Promotions++;
                 live.add(box -> r,box -> order);
                 box -> r = r;
                 box -> order = order;
                 Count++;
+                max_ref_stream[r%4] = std::max(r,max_ref_stream[r%4]);
                 return true;
             }
             else{
@@ -73,7 +77,7 @@ class BasicNursery{
                 return false;
             }
         }
-}
+    }
     inline Order* find(std::uint64_t r){
        auto& box = nursery_store[r%4][((r/4)&(window - 1))];
        if(box.has_value() && box -> r == r){
