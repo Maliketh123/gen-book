@@ -31,18 +31,26 @@ int main(int argc,char** argv){
         std :: cerr << "can not open " << path << '\n';
         return 1;
     }
+
     in.seekg(0,std::ios::end);
     std:: size_t size = in.tellg();
+
     in.seekg(0,std::ios::beg);
+
     std::vector<uint8_t> buffer(size);
+
     in.read(reinterpret_cast<char*>(buffer.data()),size);
     std::vector<double> recorded_time;
+
     std::uint64_t check_first = 0;
     std::uint64_t book_msgs = 0;
+
     for(size_t i{};i<5;++i){
          HashStore store;
         auto start = std::chrono::steady_clock::now();
+        
         BookStats it = run_book<HashStore>(store,buffer.data(),size);
+
         auto end = std::chrono::steady_clock::now();
         if(i == 0){
             Print(it);
