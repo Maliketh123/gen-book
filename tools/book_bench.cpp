@@ -59,54 +59,83 @@ void bench(T make,const std::vector<uint8_t>& buffer){
     std::cout << "ns_per_book_msg: " << time_ms[2] * 1e6 / double(book_msgs) << '\n';
 }
 
+// Stage 7: one replay, timed in batches of 1024 book messages; prints percentiles of ns per message.
+// Percentile p is the sorted value at index floor(p * (n - 1)).
+template<class T>
+void percentile(T make,const std::vector<uint8_t>& buffer,const std::string& name){
+    const std::size_t batch = 1024;
+    std::vector<double> ns;
+    auto store = make();
+    BookStats it = run_book_batched(store,buffer.data(),buffer.size(),batch,ns);
+    std::sort(ns.begin(),ns.end());
+    auto at = [&](double q){ return ns[std::size_t(q * double(ns.size() - 1))]; };
+    std::cout << "store: " << name << '\n';
+    std::cout << "batch: " << batch << '\n';
+    std::cout << "batches: " << ns.size() << '\n';
+    std::cout << "checksum: " << it.checksum << '\n';
+    if(ns.empty()) return;
+    double sum = 0;
+    for(double v : ns) sum += v;
+    std::cout << "mean: " << sum / double(ns.size()) << '\n';
+    std::cout << "p50: " << at(0.5) << '\n';
+    std::cout << "p90: " << at(0.9) << '\n';
+    std::cout << "p99: " << at(0.99) << '\n';
+    std::cout << "p99.9: " << at(0.999) << '\n';
+    std::cout << "max: " << ns.back() << '\n';
+}
+
+// Calls run(make, name) with a maker for the store called `kind`. W is read from argv[warg]
+// for the nursery stores. Returns 0 on success, 1 on a bad store name or window.
+template<class Run>
+int with_store(const std::string& kind,int argc,char** argv,int warg,Run run){
+    if(kind == "std")   { run([]{return HashStore{};},kind);  return 0; }
+    if(kind == "Boost") { run([]{return BoostStore{};},kind); return 0; }
+    if(kind == "Dense") { run([]{return DenseStore{};},kind); return 0; }
+    if(kind == "nursery" || kind == "nursery_flat"){
+        if(argc != warg + 1){
+            std::cerr << "usage: book_bench <file> [latency] " << kind << " <W>" << '\n';
+            return 1;
+        }
+        auto x = std::stoull(argv[warg]);
+        if(x == 0 || (x&(x-1)) != 0){
+            std::cerr << "invalid window length " << x << " (must be a power of two)" << '\n';
+            return 1;
+        }
+        if(kind == "nursery") run([x]{return NurseryStore(x);},kind);
+        else                  run([x]{return NurseryFlat(x);},kind);
+        return 0;
+    }
+    std::cerr << "unknown store " << kind << '\n';
+    return 1;
+}
+
 int main(int argc,char** argv){
     if(argc < 3){
-        std:: cerr << "usage: book_baseline<file> <store> [W]" << '\n';
+        std::cerr << "usage: book_bench <file> [latency] <store> [W]" << '\n';
         return 1;
     }
 
     const char* path = argv[1];
-   std::string kind = argv[2];
-    std:: ifstream in(path,std::ios::binary);
+    std::ifstream in(path,std::ios::binary);
     if(!in){
-        std :: cerr << "can not open " << path << '\n';
+        std::cerr << "can not open " << path << '\n';
         return 1;
     }
-
     in.seekg(0,std::ios::end);
-    std:: size_t size = in.tellg();
-
+    std::size_t size = in.tellg();
     in.seekg(0,std::ios::beg);
-
     std::vector<uint8_t> buffer(size);
-
     in.read(reinterpret_cast<char*>(buffer.data()),size);
-    
-    if(kind == "std"){
-        bench([]{return HashStore{};},buffer);
-    }
-    else if(kind == "Boost"){
-        bench([]{return BoostStore{};},buffer);
-    }
-    else if(kind == "Dense"){
-        bench([]{return DenseStore{};},buffer);
-    }
-    else if(kind == "nursery_flat"){
-        if(argc != 4){
-            std::cerr << "Invalid argument " << '\n';
+
+    std::string mode = argv[2];
+    if(mode == "latency"){
+        if(argc < 4){
+            std::cerr << "usage: book_bench <file> latency <store> [W]" << '\n';
             return 1;
         }
-         auto x = std::stoull(argv[3]);
-        if(x == 0 || (x&(x-1)) != 0){
-            std::cerr << "invalid window length " << '\n';
-            return 1;
-        }
-        bench([x]{return NurseryFlat(x);},buffer);
+        return with_store(argv[3],argc,argv,4,
+            [&](auto make,const std::string& name){ percentile(make,buffer,name); });
     }
-    else{
-        std::cerr << "Unknown Branch " << '\n';
-        return 1;
-    }
-       
-    return 0;
+    return with_store(mode,argc,argv,3,
+        [&](auto make,const std::string&){ bench(make,buffer); });
 }
