@@ -158,7 +158,7 @@ mkdir -p third_party/ankerl
 curl -L -o third_party/ankerl/unordered_dense.h https://raw.githubusercontent.com/martinus/unordered_dense/main/include/ankerl/unordered_dense.h
 curl -L -o third_party/ankerl/stl.h https://raw.githubusercontent.com/martinus/unordered_dense/main/include/ankerl/stl.h
 
-FLAGS="-std=c++26 -freflection -O2 -Wall -Wextra -I src -I third_party -I /opt/homebrew/include"
+FLAGS=(-std=c++26 -freflection -O2 -Wall -Wextra -I src -I third_party -I /opt/homebrew/include)
 for t in ref_order order_age book nursery; do g++-16 $FLAGS tests/test_$t.cpp -o test_$t && ./test_$t; done
 for t in ref_order order_age book_bench; do g++-16 $FLAGS tools/$t.cpp -o $t; done
 ```
