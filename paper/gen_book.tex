@@ -1,0 +1,510 @@
+\documentclass[10pt,a4paper]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{siunitx}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{tikz}
+\usepackage{hyperref}
+\usepackage{url}
+
+\sisetup{group-separator={,},group-minimum-digits=4}
+\setcounter{secnumdepth}{4}
+\newtheorem{proposition}{Proposition}
+
+\title{A Generational Order Store for Market-Data Book Building}
+\author{Nikhil Acharya\\
+National Institute of Technology Hamirpur, India}
+\date{}
+
+\begin{document}
+\sloppy
+\maketitle
+
+\begin{abstract}
+An exchange's limit order book records its outstanding buy and sell orders. To rebuild that book from an exchange feed, a feed handler must find the order named by a reference number in almost every message. Most handlers use a hash map for this lookup, but a hash map does not take advantage of how references are assigned or how long orders stay live. We study both patterns in one day of NASDAQ BX TotalView-ITCH 5.0 data. References fall into four streams, each increasing over time, and most updates concern recently added orders. We use these patterns to build a generational order store: recent orders go into fixed array slots chosen from their reference numbers, while orders that outlive their slots move to a flat hash map. On an Apple M4, our store processes 65 million messages in 8.4\,ns per message. That is 1.4 times faster than the fastest open-source hash map we tested, with lower latency at every reported percentile and the same final book.
+\end{abstract}
+
+\section{Introduction}
+\label{sec:intro}
+
+An exchange sends a stream of messages describing changes to its order book. In the NASDAQ TotalView-ITCH 5.0 protocol \cite{itch}, an add message gives an order's side, size, price and 64-bit reference number. Later messages---for example, executions, cancellations, deletions or replacements---identify that order by reference number alone. A trading firm rebuilds the book by applying each message to its own copy. It must therefore look up an order on almost every message, making this lookup part of the path from market data to a trading decision.
+
+A feed handler does three things: it receives packets, decodes each message and applies the message to its copy of the book. The time needed to receive and decode a message is mostly fixed for that message type. The time to apply it also depends on how the handler finds the order in memory. Over a full trading day, this lookup happens tens of millions of times. Many lookups concern orders that were added only moments earlier, so keeping recent orders easy to reach may save time.
+
+Let $\mathcal{M}$ be the sequence of messages in a feed. A message either adds an order $o$ under a new reference $r$, or names a reference to update, execute, cancel or delete. We call a non-add message a \emph{touch}; it usually names a live order, but it may also refer to an order that is missing. An order store provides four operations: \emph{add}$(r, o)$ stores an order; \emph{find}$(r)$ returns it if it is live; \emph{remove}$(r)$ deletes it; and \emph{size} returns the number of live orders. Our goal is to process all of $\mathcal{M}$ as quickly as possible while building exactly the book described by the feed.
+
+The usual approach is to store each order in a hash map under its reference number \cite{yoon2026}. Other recent work improves how matching engines organize orders by price \cite{yoon2026}. Newer hash maps also use flatter layouts that reduce pointer chasing \cite{lopezmunoz2022,ankerl}. These methods improve the book structure or general lookup speed, but they do not use the patterns we measure here: the order in which references appear and how long their orders stay live.
+
+This paper makes three contributions:
+\begin{itemize}
+  \item We measure reference numbers and order lifetimes in one day of NASDAQ BX data. References fall into four streams that each increase over time. 95\% of touches concern orders added within the last \num{65536} positions of their stream.
+  \item We build a generational order store from these patterns. It keeps recent orders in a direct-indexed array and moves older live orders to a flat hash map. When references increase within each stream, every live order younger than the window stays in the array.
+  \item We compare our store with \texttt{std::unordered\_map}, \texttt{boost::unordered\_flat\_map} and \texttt{ankerl::unordered\_dense} on \num{64957949} messages. We measure speed, the effect of each design choice, window size, memory use and latency percentiles.
+\end{itemize}
+
+\section{Related Work}
+\label{sec:related}
+
+\subsection{Order books and matching engines}
+Yoon \cite{yoon2026} points to two slow operations in a common matching engine: following pointers to find where to insert an order, and searching a tree to find a price. Fixed-size slots and updates that use nearby nodes reduce both costs. That work focuses on how an exchange organizes prices. It does not cover the reference lookup a feed handler needs for each message.
+
+\subsection{Hash maps}
+Modern hash maps avoid some of the pointer chasing found in older designs. Boost.Unordered's open-addressing maps, including \texttt{boost::unordered\_flat\_map}, store values directly in the bucket array \cite{lopezmunoz2022}. \texttt{ankerl::unordered\_dense} keeps values in a packed array and uses a second array to find them \cite{ankerl}. Both work for many kinds of keys, but neither uses any order in the reference numbers.
+
+\subsection{Order lifetimes}
+Other studies look at how long limit orders last and why traders cancel them. McInish et al.\ \cite{mcinish2020} study short-lived liquidity linked to fast cancellations. Dahlstr\"om et al.\ \cite{dahlstrom2024} study why cancellations happen. Degryse et al.\ \cite{degryse2025} show that high-frequency traders place the same order on several exchanges, then cancel the copies after one is filled. Fabre and Ragel \cite{fabre2023} report a median order lifetime of \SI{0.063}{\second} in their data. These papers study trader behaviour; we use order lifetimes to design a faster data structure.
+
+\subsection{Generational memory management}
+Garbage collectors often separate new objects from old ones because many objects become unused soon after they are created. This lets them clean up short-lived objects quickly \cite{zhao2022}. Our store uses the same idea for orders: it keeps recent orders separate from orders that have stayed live longer.
+
+\subsection{Software prefetching}
+He et al.\ \cite{he2021} use coroutines to work on one database transaction while waiting for data from another. A feed handler could use the same idea across batches of messages. We do not use it here.
+
+\subsection{Need for a structure-aware store}
+Earlier studies measure order lifetimes, and newer maps improve lookup speed, but neither shows whether feed patterns can speed up the lookup itself. Whether a store built on how references are assigned and how orders expire beats a general-purpose hash map has to be tested on a real market-data feed.
+
+\section{Methodology}
+\label{sec:method}
+
+\subsection{Notation}
+\label{sec:notation}
+
+Table~\ref{tab:symbols} lists the symbols used in the paper.
+
+\begin{table}[htbp]
+\centering
+\caption{Symbols.}
+\label{tab:symbols}
+\begin{tabular}{ll}
+\toprule
+symbol & meaning \\
+\midrule
+$\mathcal{M}$ & sequence of book messages \\
+$r$ & order reference number \\
+$o$ & order: side, stock locate, shares, price \\
+$s(r)$ & stream of $r$, $r \bmod 4$ \\
+$k(r)$ & position of $r$ in its stream, $\lfloor r/4 \rfloor$ \\
+$M_s$ & largest new reference seen so far in stream $s$ \\
+$a(r)$ & age of a touch of $r$ \\
+$W$ & window: number of nursery slots per stream \\
+$b(r)$ & nursery slot of $r$ \\
+$N_s[i]$ & slot $i$ of the nursery array for stream $s$ \\
+$H$ & old generation, a hash map \\
+$B$ & batch size for latency measurement \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Data}
+\label{sec:data}
+
+\subsubsection{Source}
+We use the NASDAQ BX TotalView-ITCH 5.0 file for 30 January 2019. The file contains damaged data, so we stop at the first damaged message. This leaves \num{2128817657} bytes, covering trading through 15:30 Eastern time. Each message starts with a 2-byte length, followed by its body. The length and all other integer fields are stored in big-endian order.
+
+\subsubsection{Message formats}
+We process valid add (A, F), replace (U), execution (E, C), cancellation (X) and deletion (D) messages. A message is valid if its length matches the length specified for its type. Table~\ref{tab:formats} shows which fields the replay reads and where each field starts in the message body.
+
+\begin{table}[htbp]
+\centering
+\caption{Book messages and the fields read by the replay. Offsets are in bytes from the start of the message body.}
+\label{tab:formats}
+\small
+\begin{tabular}{clrl}
+\toprule
+type & meaning & length & fields read (offset) \\
+\midrule
+A & add order & 36 & locate (1), reference (11), side (19), shares (20), price (32) \\
+F & add order with participant & 40 & as A \\
+U & replace order & 35 & old reference (11), new reference (19), shares (27), price (31) \\
+E & order executed & 31 & reference (11), executed shares (19) \\
+C & order executed with price & 36 & reference (11), executed shares (19) \\
+X & order cancelled & 23 & reference (11), cancelled shares (19) \\
+D & order deleted & 19 & reference (11) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsubsection{Message counts}
+The file contains \num{64957949} book messages (Table~\ref{tab:counts}). Adds and deletions make up 93\% of them. Every message other than an add refers to an existing order, for \num{34396663} touches in total. Each add and replace introduces a new reference, for \num{33572445} new references.
+
+\begin{table}[htbp]
+\centering
+\caption{Book messages in the file.}
+\label{tab:counts}
+\begin{tabular}{lrr}
+\toprule
+message & count & share \\
+\midrule
+add (A, F) & \num{30561286} & 47.0\% \\
+replace (U) & \num{3011159} & 4.6\% \\
+execution (E, C) & \num{1038479} & 1.6\% \\
+cancellation (X) & \num{634619} & 1.0\% \\
+deletion (D) & \num{29712406} & 45.7\% \\
+\midrule
+total & \num{64957949} & 100\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Feed measurements}
+\label{sec:measure}
+
+\subsubsection{Streams}
+We split references into four streams. A reference $r$ belongs to stream $s(r) = r \bmod 4$ and has position $k(r) = \lfloor r/4 \rfloor$ within that stream. A new reference comes from an add or the new side of a replace. For each stream, $M_s$ records the largest new reference seen so far. A new reference is \emph{below maximum} if it is no larger than the previous maximum in its stream. Its \emph{step} is $r - M_{s(r)}$, the distance from that maximum. We also measure both quantities across all four streams together, using one overall maximum.
+
+\subsubsection{Age}
+A touch is an execution, cancellation, deletion or the old reference in a replace. We define the \emph{age} of a touch to reference $r$ as
+\begin{equation}
+  a(r) = \frac{M_{s(r)} - r}{4},
+  \label{eq:age}
+\end{equation}
+the number of positions the stream has advanced since $r$ was added. If $r > M_{s(r)}$, the order has not been added yet, so the touch has no age. We group positive ages into ranges $[2^{j-1}, 2^j - 1]$ for $j \ge 1$. Age 0 has its own range.
+
+\subsection{Store design}
+\label{sec:design}
+
+\subsubsection{Interface}
+Every store supports the four operations from Section~\ref{sec:intro}. \emph{add}$(r, o)$ stores $o$ under $r$ and reports whether the reference was new. If $r$ is already live, it replaces the old order. \emph{find}$(r)$ returns the order, if it is live, so an execution can update its shares. \emph{remove}$(r)$ deletes the order if it is present and otherwise does nothing.
+
+\subsubsection{Nursery}
+Let $W$ be a power of two that sets the window size. The nursery has four arrays, $N_0, \dots, N_3$, one for each stream. Each array has $W$ slots. A reference $r$ maps to slot
+\begin{equation}
+  b(r) = k(r) \;\&\; (W - 1)
+  \label{eq:slot}
+\end{equation}
+in array $N_{s(r)}$. Here, $\&$ means bitwise AND. Because $W$ is a power of two, this gives the same slot as $k(r) \bmod W$. A slot is either empty or holds a reference and its order. Figure~\ref{fig:layout} shows the layout.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[x=0.9cm,y=0.55cm,font=\small]
+  \foreach \s in {0,1,2,3} {
+    \node[anchor=east] at (-0.2,-\s-0.5) {$N_{\s}$};
+    \foreach \i in {0,...,7} {
+      \draw (\i,-\s) rectangle (\i+1,-\s-1);
+    }
+  }
+  \foreach \i in {0,...,7} {
+    \node at (\i+0.5,0.5) {\footnotesize\i};
+  }
+  \node at (4,1.4) {slot $b(r) = k(r) \,\&\, (W-1)$, here $W = 8$};
+  \fill[gray!30] (5,-2) rectangle (6,-3);
+  \draw (5,-2) rectangle (6,-3);
+  \node[anchor=west,align=left] at (8.4,-2.5) {$r = 86$: $s = 2$, $k = 21$, $b = 5$};
+  \draw[rounded corners] (2,-5.2) rectangle (6,-6.8);
+  \node at (4,-6) {old generation $H$};
+  \draw[->,thick] (5.5,-3) .. controls (5.5,-4.2) and (4.5,-4.2) .. (4.4,-5.2);
+  \node[anchor=west] at (5.6,-4.4) {promotion};
+\end{tikzpicture}
+\caption{Nursery with four arrays, one per stream, and the old generation. An order leaves its slot for $H$ when a newer reference of the same stream maps to the same slot.}
+\label{fig:layout}
+\end{figure}
+
+\subsubsection{Old generation and promotion}
+The old generation $H$ is a hash map from references to orders. When \emph{add}$(r, o)$ finds another reference $r'$ in the same slot, it moves $r'$ and its order to $H$. We call this move a \emph{promotion}. The new order then takes the slot. Each live order is stored in one place only. \emph{find}$(r)$ and \emph{remove}$(r)$ check the slot first, then check $H$ if needed. An order stays in $H$ after promotion.
+
+\subsubsection{Duplicate check}
+If an add names an order that is already live, the store replaces that order. It does not need to check for duplicates when $r$ is larger than every reference seen so far in its stream: that reference cannot already be live. The store tracks the maximum $M_s$ for each stream and skips the lookup in $H$ when $r > M_{s(r)}$. For other adds, it checks $H$ and updates the order if it finds $r$ there.
+
+\subsubsection{Operations}
+Algorithm~\ref{alg:ops} shows how the store adds, finds and removes orders. The store also tracks the number of live orders; \emph{size} returns that count.
+
+\begin{algorithm}[htbp]
+\caption{Nursery store operations.}
+\label{alg:ops}
+\begin{algorithmic}[1]
+\Function{Add}{$r, o$}
+  \State $x \gets N_{s(r)}[b(r)]$
+  \State $\textit{new} \gets r > M_{s(r)}$
+  \If{$x$ is full and $x.r = r$}
+    \State $x.o \gets o$; \Return false
+  \EndIf
+  \If{not \textit{new} and $H$ contains $r$}
+    \State $H[r] \gets o$; \Return false
+  \EndIf
+  \If{$x$ is full}
+    \State $H[x.r] \gets x.o$ \Comment{promotion}
+  \EndIf
+  \State $x \gets (r, o)$; $M_{s(r)} \gets \max(M_{s(r)}, r)$; \Return true
+\EndFunction
+\Statex
+\Function{Find}{$r$}
+  \State $x \gets N_{s(r)}[b(r)]$
+  \If{$x$ is full and $x.r = r$} \Return $x.o$ \EndIf
+  \State \Return $H[r]$ if present, otherwise nothing
+\EndFunction
+\Statex
+\Function{Remove}{$r$}
+  \State $x \gets N_{s(r)}[b(r)]$
+  \If{$x$ is full and $x.r = r$} make $x$ empty
+  \Else{} erase $r$ from $H$ if present
+  \EndIf
+\EndFunction
+\end{algorithmic}
+\end{algorithm}
+
+\subsubsection{Residence of young orders}
+The age in Equation~\eqref{eq:age} tells us when a live order is guaranteed to stay in the nursery.
+
+\begin{proposition}
+\label{prop:resident}
+Suppose every new reference is above the maximum of its stream when it arrives. Then at any touch of a live reference $r$ with $a(r) < W$, slot $b(r)$ of $N_{s(r)}$ holds $r$.
+\end{proposition}
+
+\begin{proof}
+When $r$ is added, \textsc{Add} puts it in slot $b(r)$. While $r$ is live, it cannot have been removed. The slot can only be overwritten by a later reference $r'$ from the same stream that maps to the same slot. By assumption, $r' > r$. Since the slot repeats every $W$ positions, $k(r') \ge k(r) + W$, so $r' \ge r + 4W$. When $r'$ arrives, the stream maximum is at least $r'$, which means $a(r) \ge W$. Thus, if $a(r) < W$, the slot cannot have been overwritten and still holds $r$.
+\end{proof}
+
+With the same assumption, every touch younger than $W$ is served from the nursery. So the share of touches younger than $W$ is a lower bound on the share served there.
+
+\subsubsection{Memory footprint}
+Each order takes 12 bytes: one for its side, two for its stock locate, four for its share count, four for its price and one padding byte. A slot also stores the 8-byte reference and a flag showing whether it is full. With alignment, each slot takes 32 bytes. The four arrays use $4 \cdot W \cdot 32$ bytes in total, or \SI{8}{\mebi\byte} when $W = \num{65536}$. The old generation stores only promoted orders that are still live.
+
+\subsubsection{Worked example}
+Table~\ref{tab:example} shows five operations on stream 0 with $W = 4$. References 8 and 24 map to slot 2. When 24 is added, the store moves 8 to $H$ and puts 24 in the slot. Later, when the store finds 8, $M_0 = 24$ and $a(8) = 4 = W$. Proposition~\ref{prop:resident} does not cover this touch, and 8 is found in $H$.
+
+\begin{table}[htbp]
+\centering
+\caption{Operations on stream 0 with $W = 4$.}
+\label{tab:example}
+\begin{tabular}{lrrlll}
+\toprule
+operation & $k(r)$ & $b(r)$ & $N_0$ after & $H$ after & served by \\
+\midrule
+add(8) & 2 & 2 & $[\,\cdot,\cdot,8,\cdot\,]$ & $\{\}$ & slot \\
+add(12) & 3 & 3 & $[\,\cdot,\cdot,8,12\,]$ & $\{\}$ & slot \\
+add(24) & 6 & 2 & $[\,\cdot,\cdot,24,12\,]$ & $\{8\}$ & slot, promotes 8 \\
+find(8) & 2 & 2 & $[\,\cdot,\cdot,24,12\,]$ & $\{8\}$ & $H$ \\
+remove(24) & 6 & 2 & $[\,\cdot,\cdot,\cdot,12\,]$ & $\{8\}$ & slot \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Book replay}
+\label{sec:replay}
+
+\subsubsection{Message rules}
+The replay handles each message according to its type. For an add, it checks whether $r$ is already live. If it is, the replay counts a duplicate and replaces the order. For a replace, it removes the old reference and adds the new one, keeping the old side and stock locate but using the new share count and price. An execution or cancellation subtracts $n$ shares. If the order has $n$ shares or fewer, the replay removes it instead. A deletion also removes the order. If a message refers to an order that is not live, the replay counts it as missing and makes no change.
+
+\subsubsection{Checksum}
+To compare stores, each run reports the number of messages of each type, missing references, duplicate adds, the highest and final live-order counts, and the shares left at the end. It also calculates a checksum over the final live orders:
+\begin{equation}
+  C = \sum_{r \text{ live}} \left( r \cdot 1000003 + \textit{shares}(r) \cdot 31 + \textit{price}(r) \right) \bmod 2^{64}
+  \label{eq:checksum}
+\end{equation}
+The replay updates $C$ whenever an order changes. This gives the final checksum without a separate pass through the store.
+
+\subsection{Correctness testing}
+\label{sec:testing}
+
+We test the stores in three ways. Unit tests check each operation, including adds for references already in a slot, already in $H$, or below the stream maximum. Replay tests use 13 hand-built byte streams and check all counts and the checksum. Randomized tests create 20 feeds with adds, touches and duplicates. We replay each feed with a plain hash map and with nurseries using $W \in \{1, 2, 4, 8, 64, \num{4096}\}$. Every version must produce the same result. When $W = 1$, each stream has one nursery slot. A new order uses that slot and promotes its current order if it is still live, so this setting tests frequent promotions to $H$. On the BX file, every store reports \num{0} missing touches, \num{0} duplicates, \num{53646} live orders at the end and checksum \num{3459144820342162352}.
+
+\subsection{Experimental protocol}
+\label{sec:protocol}
+
+\subsubsection{Machine and build}
+We run all measurements on an Apple M4 computer with macOS. It has four performance cores and six efficiency cores. Each performance core has a \SI{128}{\kilo\byte} L1 data cache; the four share a \SI{16}{\mega\byte} L2 cache. We compile the code with GCC 16.2 and \texttt{-O2}. The replay uses one thread, and we do not pin it to a particular core.
+
+\subsubsection{Stores}
+We compare three hash maps: \texttt{std::unordered\_map} from GCC's libstdc++, \texttt{boost::unordered\_flat\_map} from Boost 1.92 \cite{lopezmunoz2022}, and \texttt{ankerl::unordered\_dense::map} version 5.3.3 \cite{ankerl}. None reserves space in advance. We also test the nursery with either \texttt{std::unordered\_map} or \texttt{ankerl::unordered\_dense::map} as its old generation. All stores use the same replay code, so only the store changes.
+
+\subsubsection{Throughput}
+We load the file into memory once. For each run, we replay it into a new, empty store. We take the median runtime across five runs and divide it by the number of book messages. The results in Tables~\ref{tab:stores}, \ref{tab:window} and~\ref{tab:latency} were collected in the same session.
+
+\subsubsection{Latency}
+We measure latency in one run. The \texttt{CLOCK\_UPTIME\_RAW} clock records time in nanoseconds, and we read it after every $B = \num{1024}$ book messages. We divide each batch's time by $B$, then calculate percentiles from the \num{63436} results. For $n$ sorted values, percentile $p$ is the value at position $\lfloor p(n-1) \rfloor$.
+
+\section{Results}
+\label{sec:results}
+
+\subsection{Feed properties}
+
+When we combine all four streams, \num{24581532} of the \num{33572445} new references (73\%) are below the largest reference already seen. This happens because the streams interleave. Within each stream, every new reference is larger than the previous one (Table~\ref{tab:streams}), so Proposition~\ref{prop:resident} applies to this file. References range from 2 to \num{104706486}. The largest step in a stream is \num{3528}. Between the smallest and largest references, about one number in three appears on BX. Since references in a stream differ by multiples of four, the smallest possible step is 4; 42\% to 50\% of the observed steps are exactly 4.
+
+\begin{table}[htbp]
+\centering
+\caption{New references per stream $s(r) = r \bmod 4$.}
+\label{tab:streams}
+\begin{tabular}{crrrr}
+\toprule
+stream & new references & below stream maximum & largest step & steps of 4 \\
+\midrule
+0 & \num{9128437} & 0 & \num{2256} & 50\% \\
+1 & \num{7244740} & 0 & \num{3528} & 42\% \\
+2 & \num{9729779} & 0 & \num{3204} & 49\% \\
+3 & \num{7469489} & 0 & \num{2356} & 44\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+All \num{34396663} touches refer to orders that have already been added. Table~\ref{tab:age} groups these touches by age, as defined in Equation~\eqref{eq:age}. The newest order in a stream accounts for 9.4\% of touches. More than half of the touches are to orders no more than 511 positions old; 95.2\% are no more than \num{65535} positions old. The oldest order touched is \num{25991815} positions old. At most \num{55145} orders are live at once, and \num{53646} remain live at the end of the file.
+
+\begin{table}[htbp]
+\centering
+\caption{Cumulative share of touches by age.}
+\label{tab:age}
+\begin{tabular}{rr}
+\toprule
+age at most & share of touches \\
+\midrule
+0 & 9.4\% \\
+255 & 47.1\% \\
+511 & 54.6\% \\
+\num{2047} & 70.2\% \\
+\num{32767} & 92.2\% \\
+\num{65535} & 95.2\% \\
+\num{524287} & 99.3\% \\
+\num{33554431} & 100\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Throughput}
+
+Table~\ref{tab:stores} compares the time each store takes per message. With a flat old generation, the nursery is 1.4 times faster than \texttt{ankerl::unordered\_dense}, twice as fast as \texttt{boost::unordered\_flat\_map} and eight times as fast as \texttt{std::unordered\_map}. It processes all \num{64957949} messages in about \SI{0.55}{\second}; \texttt{std::unordered\_map} takes \SI{4.4}{\second}. Even when the nursery uses \texttt{std::unordered\_map} for its old generation, it is 5.3 times faster than that map alone and performs close to \texttt{ankerl::unordered\_dense}.
+
+\begin{table}[htbp]
+\centering
+\caption{Time per book message, $W = \num{65536}$.}
+\label{tab:stores}
+\begin{tabular}{lrr}
+\toprule
+store & ns per message & speed-up \\
+\midrule
+\texttt{std::unordered\_map} & 67.4 & 1.0 \\
+\texttt{boost::unordered\_flat\_map} & 16.5 & 4.1 \\
+\texttt{ankerl::unordered\_dense::map} & 11.9 & 5.7 \\
+nursery, \texttt{std::unordered\_map} old generation & 12.7 & 5.3 \\
+nursery, flat old generation & \textbf{8.4} & \textbf{8.0} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:steps} shows how each design change affects speed. We compared each version with the one before it in a separate session, so the table gives percentage changes rather than absolute times. The flat old-generation map gives the largest speedup. Skipping a duplicate check for references above the stream maximum gives the next largest. Using a bit mask instead of remainder to choose a slot makes little difference.
+
+\begin{table}[htbp]
+\centering
+\caption{Effect of each design step, $W = \num{65536}$, relative to the previous step.}
+\label{tab:steps}
+\begin{tabular}{lr}
+\toprule
+step & change in time per message \\
+\midrule
+flat old generation instead of \texttt{std::unordered\_map} & $-33\%$ \\
+slot index by mask \eqref{eq:slot} instead of remainder & $-1\%$ \\
+duplicate check skipped above $M_s$ & $-13\%$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Window size}
+
+Table~\ref{tab:window} compares different window sizes. A larger window means fewer orders move to the old generation: the share falls from 28.8\% at $W = \num{1024}$ to 0.8\% at $W = \num{262144}$. Speed improves as the window grows to \num{65536}, where the nursery uses \SI{8}{\mebi\byte}. It then slows at \num{262144}, where the nursery uses \SI{32}{\mebi\byte}---more than the performance cores' shared \SI{16}{\mega\byte} L2 cache. At $W = \num{65536}$, the age data and Proposition~\ref{prop:resident} show that at least 95.2\% of touches are served from the nursery.
+
+\begin{table}[htbp]
+\centering
+\caption{Window size, nursery with flat old generation.}
+\label{tab:window}
+\begin{tabular}{rrrrr}
+\toprule
+$W$ & nursery size & ns per message & promoted orders & share of new references \\
+\midrule
+\num{1024} & \SI{128}{\kibi\byte} & 12.9 & \num{9659070} & 28.8\% \\
+\num{4096} & \SI{512}{\kibi\byte} & 11.5 & \num{5471907} & 16.3\% \\
+\num{16384} & \SI{2}{\mebi\byte} & 9.3 & \num{2582526} & 7.7\% \\
+\num{65536} & \SI{8}{\mebi\byte} & 8.2 & \num{962768} & 2.9\% \\
+\num{262144} & \SI{32}{\mebi\byte} & 8.7 & \num{280030} & 0.8\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Latency}
+
+Table~\ref{tab:latency} reports the time per message across \num{63436} batches. The nursery is faster at every percentile shown: 1.4 times at the mean and median, 1.5 times at p99 and 1.1 times at p99.9. Its latency also varies less between p50 and p99: the gap is \SI{3.3}{\nano\second}, compared with \SI{5.3}{\nano\second} for \texttt{ankerl::unordered\_dense}.
+
+\begin{table}[htbp]
+\centering
+\caption{Time per message in batches of \num{1024} book messages, in ns.}
+\label{tab:latency}
+\begin{tabular}{lrrrrrr}
+\toprule
+store & mean & p50 & p90 & p99 & p99.9 & max \\
+\midrule
+nursery, flat old generation & 8.8 & 8.7 & 9.6 & 12.0 & 22.7 & 127 \\
+\texttt{ankerl::unordered\_dense::map} & 12.4 & 12.2 & 14.0 & 17.5 & 24.8 & 154 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Limitations}
+\label{sec:limits}
+
+Our measurements cover one market and one trading day, ending at 15:30. NASDAQ does not document the four-stream pattern; we observed it in this file. If a feed's references do not keep increasing within each stream, the guarantee in Proposition~\ref{prop:resident} no longer holds. The duplicate-check shortcut is still safe: a reference larger than every one seen so far cannot already be live. Our results also come from one Apple M4, and another processor may need a different window size to fit its cache. The design-step comparisons in Table~\ref{tab:steps} were run in separate sessions. The replay reads data from memory, not a live network, so it does not include network delays, idle periods or queueing. We measure latency over batches of \num{1024} messages, not individual messages. The p99.9 and maximum are based on relatively few batches and vary between runs. In a second run, the nursery's p99.9 was 14.3\,ns.
+
+\section{Conclusion}
+\label{sec:conclusion}
+
+In the NASDAQ BX file, references form four streams that increase over time, and most orders are updated soon after they are added. Our store uses these patterns to make common lookups fast: it keeps recent orders in an array and older live orders in a flat hash map. On an Apple M4, it processes 65 million messages in 8.4\,ns per message and beats the general-purpose maps at every reported latency percentile. The fastest window keeps the array within the shared L2 cache. Next, this design should be tested on more days, markets and processors. It may also benefit from prefetching across batches \cite{he2021} or from applying the same idea to the book's price levels.
+
+\begin{thebibliography}{99}
+
+\bibitem{ankerl}
+M.~Leitner-Ankerl.
+\newblock \texttt{ankerl::unordered\_dense}: a fast and densely stored hashmap and hashset, version 5.3.3.
+\newblock \url{https://github.com/martinus/unordered_dense}, 2022--2026.
+
+\bibitem{dahlstrom2024}
+P.~Dahlstr\"om, B.~Hagstr\"omer and L.~L.~Nord\'en.
+\newblock The determinants of limit order cancellations.
+\newblock \emph{Financial Review}, 59(1):181--201, 2024.
+
+\bibitem{degryse2025}
+H.~Degryse, R.~De~Winne, C.~Gresse and R.~Payne.
+\newblock Duplicated orders, swift cancellations, and fast market making in fragmented markets.
+\newblock \emph{Management Science}, 2025.
+\newblock \url{https://doi.org/10.1287/mnsc.2023.01789}.
+
+\bibitem{fabre2023}
+T.~Fabre and V.~Ragel.
+\newblock Interpretable {ML} for high-frequency execution.
+\newblock arXiv:2307.04863, 2023.
+
+\bibitem{he2021}
+Y.~He, J.~Lu and T.~Wang.
+\newblock {CoroBase}: coroutine-oriented main-memory database engine.
+\newblock \emph{Proceedings of the VLDB Endowment}, 14(3), 2021.
+\newblock \url{https://doi.org/10.14778/3430915.3430932}.
+
+\bibitem{itch}
+Nasdaq.
+\newblock Nasdaq TotalView-ITCH 5.0 specification.
+\newblock \url{https://www.nasdaqtrader.com}.
+
+\bibitem{lopezmunoz2022}
+J.~M.~L\'opez~Mu\~noz.
+\newblock Advancing the state of the art for \texttt{std::unordered\_map} implementations.
+\newblock \emph{Overload}, 30(170):7--9, 2022.
+
+\bibitem{mcinish2020}
+T.~McInish, O.~Nikolsko-Rzhevska, A.~Nikolsko-Rzhevskyy and I.~Panovska.
+\newblock Fast and slow cancellations and trader behavior.
+\newblock \emph{Financial Management}, 49(4):973--996, 2020.
+
+\bibitem{yoon2026}
+J.~Yoon.
+\newblock The world's fastest matching engine algorithm.
+\newblock arXiv:2606.01183, 2026.
+
+\bibitem{zhao2022}
+W.~Zhao, S.~M.~Blackburn and K.~S.~McKinley.
+\newblock Low-latency, high-throughput garbage collection.
+\newblock In \emph{Proceedings of the 43rd ACM SIGPLAN Conference on Programming Language Design and Implementation (PLDI)}, pages 76--91, 2022.
+
+\end{thebibliography}
+
+\end{document}

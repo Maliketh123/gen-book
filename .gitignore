@@ -1,16 +1,26 @@
-data/
-build/
+# market data (several GB, not redistributable) and its symlink
+data
+
+# macOS
 .DS_Store
+
+# build output
+build/
 ref_order
-test_ref_order
 order_age
-test_order_age
 book_baseline
-test_book
-book_baseline
-test_book
 book_nursery
-test_nursery
 book_bench
+test_ref_order
+test_order_age
+test_book
 test_nursery
-book_nursery
+
+# benchmark output
+results.txt
+
+# LaTeX build files
+paper/*.aux
+paper/*.log
+paper/*.out
+paper/*.synctex.gz
